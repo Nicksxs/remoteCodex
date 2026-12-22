@@ -132,6 +132,36 @@ npm run check
 - `public/`：手机优先的全屏 PWA
 - `test/`：协议适配、安全、隧道与 HTTP 桥接集成测试
 
+## macOS 菜单栏常驻 App 与 Flutter 手机端
+
+除了浏览器 PWA，仓库还包含两套原生客户端：
+
+### 1. macOS 菜单栏常驻 App（`macos-menubar/`）
+
+用系统自带 `swiftc` 即可零依赖编译为约 180KB 的原生菜单栏应用，自动固定 192-bit 令牌并管理后台桥接服务：
+
+```bash
+npm run macos:build
+open dist/RemoteCodex.app
+```
+
+- 菜单栏一键切换 **Headscale / Tailscale 私网（自动识别 `100.64.x.x`）**、局域网 Wi-Fi 或 Cloudflare 临时隧道。
+- 一键开关**开机自动启动**（`~/Library/LaunchAgents/com.remotecodex.menubar.plist`）。
+- 弹窗展示原生二维码、一键复制配对链接与查看实时日志。
+
+### 2. Flutter 跨平台手机 App（`mobile-flutter/`）
+
+支持保存多台电脑主机（Headscale 固定 IP / 局域网 / 隧道）、零闪屏原生流式 Markdown 对话、双端（Codex + Antigravity）筛选与新建会话、`ask_question` 单选/多选卡片、审批底部弹窗与 Codex 桌面锁自动分叉。
+
+- **云端直接下载 APK**：每次推送到 GitHub 后，Actions 工作流 `Build Android APK` 会自动编译并上传 `remote-codex-android-apk` 安装包。
+- **本机编译**：安装 Flutter 3.24+ 后执行：
+  ```bash
+  cd mobile-flutter
+  flutter create --platforms=android,ios --org com.remotecodex --project-name remote_codex_mobile .
+  flutter pub get
+  flutter run
+  ```
+
 ## 当前范围
 
 已实现：Codex 与 Antigravity 双后端同时接入、会话列表与游标分页、新建/恢复会话、桌面锁冲突无感只读与自动分叉（Codex）、模型与思考深度选择、流式回复、思考/计划/命令/文件/工具过程卡片、插话、停止、命令与权限审批、`request_user_input` 回答、锁屏重连同步和 PWA 外壳。

@@ -26,6 +26,7 @@
     "remote": "node src/server.mjs --remote",
     "codex": "node src/server.mjs --agent codex",
     "antigravity": "node src/server.mjs --agent antigravity",
+    "macos:build": "bash macos-menubar/build.sh",
     "test": "node --test",
     "check": "npm test && node --check src/server.mjs && node --check public/app.js"
   },

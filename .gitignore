@@ -7,3 +7,7 @@ node_modules/
 .DS_Store
 npm-debug.log*
 coverage/
+dist/
+mobile-flutter/.dart_tool/
+mobile-flutter/build/
+mobile-flutter/.flutter-plugins*
