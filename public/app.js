@@ -26,7 +26,9 @@ const state = {
   errorsByProvider: { codex: "", antigravity: "" },
   listRequestByProvider: { codex: 0, antigravity: 0 },
   models: [], current: null, writerLocked: false, subscribedCodexThreadId: null,
-  items: new Map(), itemOrder: [], pending: new Map(), activeTurnId: null, busy: false,
+  items: new Map(), itemOrder: [], itemNodes: new Map(), dirtyItems: new Set(),
+  renderFrame: 0, forceScrollPending: false,
+  pending: new Map(), activeTurnId: null, busy: false,
   questionDrafts: new Map(),
   selectedEffort: "", eventAbort: null, reconnectTimer: null,
   eventTransport: "sse", eventCursor: 0, eventSession: null,
@@ -493,12 +495,20 @@ async function fetchThread(thread) {
 
 function upsertItem(item, shouldRender = true) {
   if (!item?.id) return;
-  if (!state.items.has(item.id)) state.itemOrder.push(item.id);
+  const isNew = !state.items.has(item.id);
+  if (isNew) state.itemOrder.push(item.id);
   state.items.set(item.id, item);
-  if (shouldRender) renderMessages();
+  state.dirtyItems.add(item.id);
+  if (item.type === "userMessage") {
+    for (const [existingId, existingEl] of state.itemNodes.entries()) {
+      if (existingEl.classList.contains("question-card")) state.dirtyItems.add(existingId);
+    }
+  }
+  if (shouldRender) scheduleRenderMessages();
 }
 
 function applyThreadResult(result, provider, { resetScroll = false, writerLocked = false } = {}) {
+  const switchedThread = !state.current || state.current.id !== result.thread?.id || state.current.provider !== provider;
   state.current = { ...result.thread, provider };
   state.writerLocked = writerLocked;
   state.activeTurnId = null;
@@ -512,7 +522,7 @@ function applyThreadResult(result, provider, { resetScroll = false, writerLocked
   els.title.textContent = result.thread?.name || result.thread?.preview || "未命名会话";
   syncConversationAgentUi();
   setBusy(!writerLocked && (result.thread?.status?.type === "active" || Boolean(state.activeTurnId)));
-  renderMessages(resetScroll);
+  renderMessages(resetScroll, { rebuild: switchedThread });
 }
 
 async function refreshCurrentThread() {
@@ -578,10 +588,13 @@ async function createThread() {
     state.selectedEffort = antigravity ? "" : els.effort.value;
     state.items.clear();
     state.itemOrder = [];
+    state.itemNodes.clear();
+    state.dirtyItems.clear();
     state.activeTurnId = null;
     syncConversationAgentUi();
     setBusy(false);
     els.title.textContent = "新会话";
+    renderMessages(true, { rebuild: true });
     showConversation();
     closeOverlays();
     await loadProviderThreads(provider, null, true);
@@ -737,24 +750,129 @@ function renderThreads() {
   }
 }
 
-function renderMessages(forceScroll = false) {
+function scheduleRenderMessages(forceScroll = false) {
+  if (forceScroll) state.forceScrollPending = true;
+  if (state.renderFrame) return;
+  state.renderFrame = requestAnimationFrame(() => {
+    const stick = state.forceScrollPending;
+    state.renderFrame = 0;
+    state.forceScrollPending = false;
+    renderMessages(stick);
+  });
+}
+
+function renderMessages(forceScroll = false, { rebuild = false } = {}) {
   const shouldStick = forceScroll || isNearBottom();
-  const openIds = new Set(
-    [...els.messageList.querySelectorAll("details[data-item-id]")].filter((el) => el.open).map((el) => el.dataset.itemId),
-  );
-  els.messageList.replaceChildren();
-  for (const id of state.itemOrder) {
-    const item = state.items.get(id);
-    const element = itemElement(item);
-    if (!element) continue;
-    element.dataset.itemId = id;
-    if (openIds.has(id) && "open" in element) element.open = true;
-    els.messageList.append(element);
+
+  if (rebuild) {
+    state.itemNodes.clear();
+    state.dirtyItems.clear();
+    els.messageList.replaceChildren();
+    for (const id of state.itemOrder) {
+      const element = itemElement(state.items.get(id));
+      if (!element) continue;
+      element.dataset.itemId = id;
+      state.itemNodes.set(id, element);
+      els.messageList.append(element);
+    }
+  } else {
+    const emptyNode = els.messageList.querySelector(":scope > .thread-empty");
+    if (emptyNode && state.itemOrder.length) emptyNode.remove();
+
+    for (const [existingId, existingEl] of [...state.itemNodes.entries()]) {
+      if (!state.items.has(existingId)) {
+        existingEl.remove();
+        state.itemNodes.delete(existingId);
+      }
+    }
+
+    const targets = state.dirtyItems.size ? [...state.dirtyItems] : state.itemOrder;
+    state.dirtyItems.clear();
+
+    for (const id of targets) {
+      const item = state.items.get(id);
+      if (!item) continue;
+      const existing = state.itemNodes.get(id);
+      if (existing && patchItemElement(existing, item)) continue;
+
+      const element = itemElement(item);
+      if (!element) {
+        if (existing) {
+          existing.remove();
+          state.itemNodes.delete(id);
+        }
+        continue;
+      }
+      element.dataset.itemId = id;
+      if (existing) {
+        existing.replaceWith(element);
+      } else {
+        insertInOrder(id, element);
+      }
+      state.itemNodes.set(id, element);
+    }
   }
+
   if (!els.messageList.childElementCount) {
     els.messageList.append(node("div", "thread-empty", "还没有消息，在下方输入任务开始对话"));
   }
-  if (shouldStick) requestAnimationFrame(scrollToLatest);
+  if (shouldStick) scrollToLatest();
+}
+
+function insertInOrder(id, element) {
+  const idx = state.itemOrder.indexOf(id);
+  for (let i = idx + 1; i < state.itemOrder.length; i += 1) {
+    const nextNode = state.itemNodes.get(state.itemOrder[i]);
+    if (nextNode && nextNode.parentNode === els.messageList) {
+      els.messageList.insertBefore(element, nextNode);
+      return;
+    }
+  }
+  els.messageList.append(element);
+}
+
+function patchItemElement(existing, item) {
+  if (item.type === "agentMessage" && existing.classList.contains("agent")) {
+    const content = existing.querySelector(".message-text");
+    if (!content) return false;
+    content.replaceChildren();
+    renderRichText(content, item.text || "");
+    return true;
+  }
+  if (item.type === "userMessage" && existing.classList.contains("user")) {
+    const text = (item.content || []).map((part) => part.text || (part.type === "image" ? "[图片]" : "")).filter(Boolean).join("\n");
+    existing.textContent = text;
+    return true;
+  }
+  const descriptor = activityDescriptor(item);
+  if (descriptor && existing.tagName === "DETAILS" && existing.classList.contains("activity-card")) {
+    const summary = existing.querySelector("summary");
+    const body = existing.querySelector(".activity-body");
+    if (!summary || !body) return false;
+    summary.textContent = descriptor.label;
+    body.textContent = descriptor.body || "进行中…";
+    existing.classList.toggle("failed", Boolean(descriptor.failed));
+    return true;
+  }
+  return false;
+}
+
+function activityDescriptor(item) {
+  if (item.type === "reasoning") return { label: "思考过程", body: [...(item.summary || []), ...(item.content || [])].join("\n"), failed: false };
+  if (item.type === "plan") return { label: "执行计划", body: item.text || "", failed: false };
+  if (item.type === "commandExecution") return { label: `命令 · ${statusLabel(item.status)}`, body: `${item.command || ""}${item.aggregatedOutput ? `\n\n${item.aggregatedOutput}` : ""}`, failed: item.status === "failed" };
+  if (item.type === "fileChange") {
+    const changes = (item.changes || []).map((change) => `${change.kind?.type || change.type || "修改"}  ${change.path || ""}`).join("\n");
+    return { label: `文件修改 · ${statusLabel(item.status)}`, body: changes, failed: false };
+  }
+  if (item.type === "mcpToolCall") return { label: `工具 · ${item.server || "MCP"}/${item.tool || ""}`, body: pretty(item.result || item.error || item.arguments || ""), failed: item.status === "failed" };
+  if (item.type === "antigravityTool") {
+    if (extractAskQuestions(item).length) return null;
+    return { label: `工具 · ${item.details.title || item.details.kind || "Antigravity"} · ${statusLabel(item.status)}`, body: pretty(item.details), failed: item.status === "failed" };
+  }
+  if (item.type === "collabAgentToolCall" || item.type === "subAgentActivity") return { label: "子任务", body: pretty(item), failed: false };
+  if (item.type === "webSearch") return { label: "网络搜索", body: item.query || pretty(item), failed: false };
+  return null;
 }
 
 function threadButton(thread) {
@@ -1328,6 +1446,9 @@ function showHome({ fromPopstate = false } = {}) {
   state.activeTurnId = null;
   state.items.clear();
   state.itemOrder = [];
+  state.itemNodes.clear();
+  state.dirtyItems.clear();
+  els.messageList.replaceChildren();
   els.title.textContent = "Remote Codex";
   els.welcome.classList.remove("hidden");
   els.conversation.classList.add("hidden");
