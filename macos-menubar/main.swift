@@ -1,4 +1,5 @@
 import AppKit
+import CFNetwork
 import CoreImage
 import Foundation
 
@@ -12,6 +13,43 @@ struct BridgeConfig: Codable {
     var repoPath: String
     var nodePath: String
     var customHost: String
+    var proxyMode: String   // "system" | "custom" | "direct"
+    var proxyURL: String
+
+    init(
+        mode: String,
+        port: Int,
+        token: String,
+        cwd: String,
+        repoPath: String,
+        nodePath: String,
+        customHost: String,
+        proxyMode: String = "system",
+        proxyURL: String = ""
+    ) {
+        self.mode = mode
+        self.port = port
+        self.token = token
+        self.cwd = cwd
+        self.repoPath = repoPath
+        self.nodePath = nodePath
+        self.customHost = customHost
+        self.proxyMode = proxyMode
+        self.proxyURL = proxyURL
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "lan"
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 4173
+        token = try c.decodeIfPresent(String.self, forKey: .token) ?? ConfigStore.generateToken()
+        cwd = try c.decodeIfPresent(String.self, forKey: .cwd) ?? ConfigStore.defaultRepoPath()
+        repoPath = try c.decodeIfPresent(String.self, forKey: .repoPath) ?? ConfigStore.defaultRepoPath()
+        nodePath = try c.decodeIfPresent(String.self, forKey: .nodePath) ?? ConfigStore.detectNodePath()
+        customHost = try c.decodeIfPresent(String.self, forKey: .customHost) ?? ""
+        proxyMode = try c.decodeIfPresent(String.self, forKey: .proxyMode) ?? "system"
+        proxyURL = try c.decodeIfPresent(String.self, forKey: .proxyURL) ?? ""
+    }
 }
 
 final class ConfigStore {
@@ -174,6 +212,43 @@ enum NetworkDetector {
         }
         return nil
     }
+
+    static func systemProxyURL() -> String? {
+        guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+            return nil
+        }
+        if (settings[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1,
+           let host = settings[kCFNetworkProxiesHTTPSProxy as String] as? String,
+           let port = settings[kCFNetworkProxiesHTTPSPort as String] as? Int,
+           !host.isEmpty {
+            return "http://\(host):\(port)"
+        }
+        if (settings[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1,
+           let host = settings[kCFNetworkProxiesHTTPProxy as String] as? String,
+           let port = settings[kCFNetworkProxiesHTTPPort as String] as? Int,
+           !host.isEmpty {
+            return "http://\(host):\(port)"
+        }
+        if (settings[kCFNetworkProxiesSOCKSEnable as String] as? Int) == 1,
+           let host = settings[kCFNetworkProxiesSOCKSProxy as String] as? String,
+           let port = settings[kCFNetworkProxiesSOCKSPort as String] as? Int,
+           !host.isEmpty {
+            return "socks5://\(host):\(port)"
+        }
+        return nil
+    }
+
+    static func effectiveProxy(for config: BridgeConfig) -> String? {
+        switch config.proxyMode {
+        case "direct":
+            return nil
+        case "custom":
+            let trimmed = config.proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        default:
+            return systemProxyURL()
+        }
+    }
 }
 
 // MARK: - Bridge Process Manager
@@ -250,6 +325,18 @@ final class BridgeManager {
         let extraPath = [nodeDir, "\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
             .joined(separator: ":")
         env["PATH"] = "\(extraPath):\(env["PATH"] ?? "")"
+
+        let proxyKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        if let proxy = NetworkDetector.effectiveProxy(for: config) {
+            for key in proxyKeys { env[key] = proxy }
+            let bypass = "127.0.0.1,localhost,::1,100.64.0.0/10,192.168.0.0/16,10.0.0.0/8,.local"
+            env["NO_PROXY"] = bypass
+            env["no_proxy"] = bypass
+            appendLog("代理：\(proxy)（已排除本机与内网）")
+        } else {
+            for key in proxyKeys { env.removeValue(forKey: key) }
+            appendLog("代理：直连")
+        }
         proc.environment = env
 
         let outPipe = Pipe()
@@ -542,6 +629,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         modeParent.submenu = modeMenu
         menu.addItem(modeParent)
 
+        let proxyMenu = NSMenu()
+        let sysProxy = NetworkDetector.systemProxyURL()
+        let sysTitle = sysProxy != nil ? "跟随系统代理（\(sysProxy!)）" : "跟随系统代理（当前未开启）"
+        let sysItem = NSMenuItem(title: sysTitle, action: #selector(selectProxyMode(_:)), keyEquivalent: "")
+        sysItem.target = self
+        sysItem.representedObject = "system"
+        sysItem.state = (config.proxyMode == "system") ? .on : .off
+        proxyMenu.addItem(sysItem)
+
+        let customLabel = config.proxyURL.isEmpty ? "手动设置代理地址…" : "手动代理（\(config.proxyURL)）…"
+        let customItem = NSMenuItem(title: customLabel, action: #selector(editCustomProxy), keyEquivalent: "")
+        customItem.target = self
+        customItem.state = (config.proxyMode == "custom") ? .on : .off
+        proxyMenu.addItem(customItem)
+
+        let directItem = NSMenuItem(title: "不使用代理（直连）", action: #selector(selectProxyMode(_:)), keyEquivalent: "")
+        directItem.target = self
+        directItem.representedObject = "direct"
+        directItem.state = (config.proxyMode == "direct") ? .on : .off
+        proxyMenu.addItem(directItem)
+
+        let activeProxy = NetworkDetector.effectiveProxy(for: config)
+        let proxyParent = NSMenuItem(title: activeProxy != nil ? "代理：\(activeProxy!)" : "代理：直连", action: nil, keyEquivalent: "")
+        proxyParent.submenu = proxyMenu
+        menu.addItem(proxyParent)
+
         let cwdItem = NSMenuItem(title: "默认目录：\((config.cwd as NSString).lastPathComponent)", action: #selector(chooseCwd), keyEquivalent: "")
         cwdItem.target = self
         menu.addItem(cwdItem)
@@ -601,6 +714,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.mode = mode
         ConfigStore.save(config)
         manager.start(config: config)
+    }
+
+    @objc private func selectProxyMode(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        config.proxyMode = mode
+        ConfigStore.save(config)
+        manager.start(config: config)
+    }
+
+    @objc private func editCustomProxy() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "设置代理地址"
+        alert.informativeText = "支持 http://、https:// 或 socks5://（例如 http://127.0.0.1:1087 或 http://127.0.0.1:7890）。"
+        alert.addButton(withTitle: "保存并重启")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = "http://127.0.0.1:1087"
+        field.stringValue = config.proxyURL.isEmpty ? (NetworkDetector.systemProxyURL() ?? "") : config.proxyURL
+        alert.accessoryView = field
+        if alert.runModal() == .alertFirstButtonReturn {
+            let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            config.proxyURL = trimmed
+            config.proxyMode = trimmed.isEmpty ? "direct" : "custom"
+            ConfigStore.save(config)
+            manager.start(config: config)
+        }
     }
 
     @objc private func chooseCwd() {
